@@ -1,15 +1,22 @@
 {
-    "name": "@codecrafters/build-your-own-git",
-    "version": "1.0.0",
-    "description": "Build your own Git challenge, from CodeCrafters",
-    "main": "main.js",
-    "scripts": {
-        "dev": "node app/main.js"
-    },
-    "keywords": [
-        "build-your-own-x"
-    ],
-    "author": "",
-    "license": "MIT",
-    "dependencies": {}
+  "name": "@codecrafters/build-your-own-git",
+  "version": "1.0.0",
+  "description": "Build your own Git challenge, from CodeCrafters",
+  "keywords": [
+    "build-your-own-x"
+  ],
+  "license": "MIT",
+  "author": "",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "dev": "node app/main.js",
+    "check": "ultracite check",
+    "fix": "ultracite fix"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.80.0",
+    "oxlint": "^1.96.0",
+    "ultracite": "^8.3.2"
+  }
 }

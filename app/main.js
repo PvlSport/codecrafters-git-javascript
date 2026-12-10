@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -27,6 +28,33 @@ const readBlobFile = () => {
   process.stdout.write(content.subarray(content.indexOf(0) + 1));
 };
 
+const hashObject = () => {
+  const [name] = process.argv.slice(4);
+  const file = fs.readFileSync(path.join(process.cwd(), name));
+
+  const header = `blob ${file.length}\0`;
+  const sha1 = crypto
+    .createHash("sha1")
+    .update(header + file)
+    .digest("hex");
+
+  fs.mkdirSync(path.join(process.cwd(), ".git", "objects", sha1.slice(0, 2)), {
+    recursive: true,
+  });
+
+  fs.writeFileSync(
+    path.join(
+      process.cwd(),
+      ".git",
+      "objects",
+      sha1.slice(0, 2),
+      sha1.slice(2)
+    ),
+    zlib.deflateSync(header + file)
+  );
+  process.stdout.write(sha1);
+};
+
 const [command] = process.argv.slice(2);
 
 switch (command) {
@@ -37,6 +65,11 @@ switch (command) {
 
   case "cat-file": {
     readBlobFile();
+    break;
+  }
+
+  case "hash-object": {
+    hashObject();
     break;
   }
 

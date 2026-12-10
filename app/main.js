@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
+const [command, flag, param] = process.argv.slice(2);
+
 const createGitDirectory = () => {
   fs.mkdirSync(path.join(process.cwd(), ".git"), { recursive: true });
   fs.mkdirSync(path.join(process.cwd(), ".git", "objects"), {
@@ -18,7 +20,7 @@ const createGitDirectory = () => {
 };
 
 const readBlobFile = () => {
-  const [hash] = process.argv.slice(4);
+  const hash = param;
 
   const blob = fs.readFileSync(
     path.join(process.cwd(), ".git", "objects", hash.slice(0, 2), hash.slice(2))
@@ -29,10 +31,11 @@ const readBlobFile = () => {
 };
 
 const hashObject = () => {
-  const [name] = process.argv.slice(4);
+  const name = param;
   const file = fs.readFileSync(path.join(process.cwd(), name));
 
   const header = `blob ${file.length}\0`;
+
   const sha1 = crypto
     .createHash("sha1")
     .update(header + file)
@@ -55,7 +58,34 @@ const hashObject = () => {
   process.stdout.write(sha1);
 };
 
-const [command] = process.argv.slice(2);
+const showTree = () => {
+  const sha = param;
+  const directory = sha.slice(0, 2);
+  const fileName = sha.slice(2);
+
+  const filePath = path.join(
+    process.cwd(),
+    ".git",
+    "objects",
+    directory,
+    fileName
+  );
+
+  const inflatedContent = zlib
+    .inflateSync(fs.readFileSync(filePath))
+    .toString()
+    .split("\0");
+
+  const content = inflatedContent
+    .slice(1)
+    .filter((value) => value.includes(" "));
+
+  const names = content.map((value) => value.split(" ")[1]);
+
+  for (const name of names) {
+    process.stdout.write(`${name}\n`);
+  }
+};
 
 switch (command) {
   case "init": {
@@ -69,7 +99,18 @@ switch (command) {
   }
 
   case "hash-object": {
-    hashObject();
+    if (flag === "-w") {
+      hashObject();
+    }
+
+    break;
+  }
+
+  case "ls-tree": {
+    if (flag === "--name-only") {
+      showTree();
+    }
+
     break;
   }
 

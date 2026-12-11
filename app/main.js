@@ -138,10 +138,10 @@ const writeTree = (basePath) => {
 
 const commitTree = () => {
   const args = process.argv.slice(3);
-  const [treeSha] = args.slice(3);
-  const parendId = args.indexOf("-p");
+  const [treeSha] = args;
+  const parentId = args.indexOf("-p");
   const messageId = args.indexOf("-m");
-  const parentSha = parendId === -1 ? null : args[parendId + 1];
+  const parentSha = parentId === -1 ? null : args[parentId + 1];
   const message = messageId === -1 ? "" : args[messageId + 1];
   const time = `${Math.floor(Date.now() / 1000).toString()} +0000`;
   const author = "Dev <dev@example.com>";
@@ -153,21 +153,10 @@ const commitTree = () => {
   }
 
   content += `author ${author} ${time}\n`;
-  content += `commiter ${author} ${time}\n`;
+  content += `committer ${author} ${time}\n`;
   content += `\n${message}\n`;
 
-  const contenBuffer = Buffer.from(content);
-  const header = Buffer.from(`commit ${contenBuffer.length}\0`);
-  const result = Buffer.concat([header, contenBuffer]);
-  const sha = crypto.createHash("sha1").update(result).digest("hex");
-
-  const folder = sha.slice(0, 2);
-  const file = sha.slice(2);
-  const folderPath = path.join(process.cwd(), ".git", "objects", folder);
-  fs.mkdirSync(folderPath, { recursive: true });
-  fs.writeFileSync(path.join(folderPath, file), zlib.deflateSync(result));
-
-  return sha;
+  return writeObject("commit", Buffer.from(content));
 };
 
 switch (command) {

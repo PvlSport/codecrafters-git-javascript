@@ -165,7 +165,7 @@ const commitTree = () => {
   const file = sha.slice(2);
   const folderPath = path.join(process.cwd(), ".git", "objects", folder);
   fs.mkdirSync(folderPath, { recursive: true });
-  fs.writeFileSync(path.join(folderPath, file), zlib.deflateSync(buffer));
+  fs.writeFileSync(path.join(folderPath, file), zlib.deflateSync(result));
 
   return sha;
 };

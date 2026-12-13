@@ -34,7 +34,7 @@ const readBlobFile = () => {
   process.stdout.write(content.subarray(content.indexOf(0) + 1));
 };
 
-const writeObject = (type, content) => {
+const writeObject = (type, content, workDir = process.cwd()) => {
   const buffer = Buffer.concat([
     Buffer.from(`${type} ${content.length}\0`),
     content,
@@ -43,7 +43,7 @@ const writeObject = (type, content) => {
   const hash = crypto.createHash("sha1").update(buffer).digest("hex");
 
   const objectDirectory = path.join(
-    process.cwd(),
+    workDir,
     ".git",
     "objects",
     hash.slice(0, 2)
@@ -224,7 +224,7 @@ const fetchPackfile = (repoUrl, wantHash) =>
   // oxlint-disable-next-line promise/avoid-new
   new Promise((resolve, reject) => {
     const url = new URL(`${repoUrl}/git-upload-pack`);
-    const caps = "multi_ack_detailed side-bank-64k agent=git/node-clone";
+    const caps = "multi_ack_detailed side-band-64k agent=git/node-clone";
     const wantLine = `want ${wantHash} ${caps}\n`;
     const length = (wantLine.length + 4).toString(16).padStart(4, "0");
     const body = `${length}${wantLine}00000009done\n`;
@@ -289,14 +289,15 @@ const demuxSideband = (buffer) => {
       continue;
     }
 
-    const [channel, content] = payload;
+    const [channel] = payload;
+    const content = payload.subarray(1);
 
     if (channel === 1) {
       packetDataParts.push(content);
     } else if (channel === 2) {
       process.stdout.write(`[REMOTE]: ${content.toString("utf-8")}`);
     } else if (channel === 3) {
-      console.error(`[REMOTE ERROR]: ${content.toString("utf-8")}`);
+      throw new Error(`Remote error: ${content.toString("utf-8")}`);
     }
   }
 
@@ -487,9 +488,10 @@ const applyDelta = (baseBuf, deltaBuf) => {
 /* oxlint-enable no-bitwise */
 
 const computeHash = (obj) => {
-  const header = Buffer.from(`${obj.type.toLowerCase()} ${obj.data.length}\0`);
+  const data = obj.resolvedData ?? obj.data;
+  const header = Buffer.from(`${obj.type.toLowerCase()} ${data.length}\0`);
 
-  const store = Buffer.concat([header, obj.data]);
+  const store = Buffer.concat([header, data]);
 
   return crypto.createHash("sha1").update(store).digest("hex");
 };
@@ -629,7 +631,8 @@ const clone = async () => {
     for (const obj of resolvedObjects) {
       const hash = writeObject(
         obj.type.toLowerCase(),
-        Buffer.from(obj.resolvedData)
+        Buffer.from(obj.resolvedData),
+        workDir
       );
 
       objMap.set(hash, obj);
@@ -651,6 +654,7 @@ const clone = async () => {
     extractTree(treeHash, workDir, objMap);
   } catch (error) {
     console.error("ERROR:", error.message);
+    process.exitCode = 1;
   }
 };
 
@@ -692,7 +696,7 @@ switch (command) {
   }
 
   case "clone": {
-    clone();
+    await clone();
     break;
   }
 

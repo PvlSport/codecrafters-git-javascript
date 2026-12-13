@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import https from "node:https";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+const inflateAsync = promisify(zlib.inflate);
 
 const [command, flag, param] = process.argv.slice(2);
 
@@ -159,6 +163,497 @@ const commitTree = () => {
   return writeObject("commit", Buffer.from(content));
 };
 
+const fetchRefsWithLogging = (repoUrl) =>
+  // Adapt the callback-based HTTPS API to a promise.
+  // oxlint-disable-next-line promise/avoid-new
+  new Promise((resolve, reject) => {
+    const url = new URL(`${repoUrl}/info/refs?service=git-upload-pack`);
+
+    const req = https.request(url, (res) => {
+      if (res.statusCode !== 200) {
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+
+      const data = [];
+
+      res.on("data", (c) => data.push(c));
+
+      res.on("end", () => {
+        const buffer = Buffer.concat(data);
+        resolve(buffer);
+      });
+    });
+
+    req.on("error", reject);
+    req.end();
+  });
+
+const parsePktLines = (buffer) => {
+  let cursor = 0;
+  const lines = [];
+
+  while (cursor < buffer.length) {
+    const lengthHeader = buffer.toString("utf-8", cursor, cursor + 4);
+    cursor += 4;
+
+    if (lengthHeader === "0000") {
+      lines.push({ type: "flush", data: null });
+      continue;
+    }
+
+    const length = Number.parseInt(lengthHeader, 16);
+
+    if (Number.isNaN(length) || length === 0) {
+      continue;
+    }
+
+    const content = buffer
+      .toString("utf-8", cursor, cursor + (length - 4))
+      .trim();
+
+    lines.push({ type: "data", data: content });
+
+    cursor += length - 4;
+  }
+
+  return lines;
+};
+
+const fetchPackfile = (repoUrl, wantHash) =>
+  // Adapt the callback-based HTTPS API to a promise.
+  // oxlint-disable-next-line promise/avoid-new
+  new Promise((resolve, reject) => {
+    const url = new URL(`${repoUrl}/git-upload-pack`);
+    const caps = "multi_ack_detailed side-bank-64k agent=git/node-clone";
+    const wantLine = `want ${wantHash} ${caps}\n`;
+    const length = (wantLine.length + 4).toString(16).padStart(4, "0");
+    const body = `${length}${wantLine}00000009done\n`;
+
+    const options = {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-git-upload-pack-request",
+        "user-agent": "git/node-clone",
+      },
+    };
+
+    const req = https.request(url, options, (res) => {
+      if (res.statusCode !== 200) {
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+
+      const chunks = [];
+      let totalSize = 0;
+
+      res.on("data", (chunk) => {
+        chunks.push(chunk);
+        totalSize += chunk.length;
+        process.stdout.write(
+          `\rDownloaded: ${(totalSize / 1024).toFixed(2)} KB`
+        );
+      });
+
+      res.on("end", () => {
+        resolve(Buffer.concat(chunks));
+      });
+    });
+
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+
+const demuxSideband = (buffer) => {
+  const packetDataParts = [];
+  let cursor = 0;
+
+  while (cursor < buffer.length) {
+    const lengthHex = buffer.toString("utf-8", cursor, cursor + 4);
+    cursor += 4;
+
+    if (lengthHex === "0000") {
+      continue;
+    }
+
+    const length = Number.parseInt(lengthHex, 16);
+
+    if (Number.isNaN(length)) {
+      break;
+    }
+
+    const remaining = length - 4;
+    const payload = buffer.slice(cursor, cursor + remaining);
+    cursor += remaining;
+
+    if (payload.toString("utf-8") === "NAK\n") {
+      continue;
+    }
+
+    const [channel, content] = payload;
+
+    if (channel === 1) {
+      packetDataParts.push(content);
+    } else if (channel === 2) {
+      process.stdout.write(`[REMOTE]: ${content.toString("utf-8")}`);
+    } else if (channel === 3) {
+      console.error(`[REMOTE ERROR]: ${content.toString("utf-8")}`);
+    }
+  }
+
+  return Buffer.concat(packetDataParts);
+};
+
+// Git pack headers and delta instructions encode fields as bit masks.
+/* oxlint-disable no-bitwise */
+class PackParser {
+  constructor(buffer) {
+    this.buffer = buffer;
+    this.cursor = 0;
+    this.objects = [];
+  }
+
+  read(bytes) {
+    const chunk = this.buffer.slice(this.cursor, this.cursor + bytes);
+    this.cursor += bytes;
+
+    return chunk;
+  }
+
+  async parse() {
+    const sig = this.read(4).toString("utf-8");
+
+    if (sig !== "PACK") {
+      throw new Error("Invalid signature");
+    }
+
+    // Version
+    this.read(4);
+
+    // Object count
+    const numObjects = this.read(4).readUInt32BE(0);
+
+    for (let i = 0; i < numObjects; i += 1) {
+      // Each object advances the shared cursor to the next compressed stream.
+      // oxlint-disable-next-line no-await-in-loop
+      await this.parseObject(i);
+    }
+
+    return this.objects;
+  }
+
+  async parseObject(index) {
+    const objStartOffset = this.cursor;
+    let [byte] = this.read(1);
+    const typeId = (byte & 0x70) >> 4;
+    let size = byte & 0x0f;
+    let shift = 4;
+
+    while (byte & 0x80) {
+      [byte] = this.read(1);
+      size += (byte & 0x7f) << shift;
+      shift += 7;
+    }
+
+    const typeMap = {
+      1: "COMMIT",
+      2: "TREE",
+      3: "BLOB",
+      4: "TAG",
+      6: "OFS_DELTA",
+      7: "REF_DELTA",
+    };
+
+    const typeStr = typeMap[typeId] || "UNKNOWN";
+
+    let deltaBase = null;
+
+    if (typeId === 6) {
+      let [offsetByte] = this.read(1);
+      let offset = offsetByte & 0x7f;
+
+      while (offsetByte & 0x80) {
+        [offsetByte] = this.read(1);
+        offset = ((offset + 1) << 7) | (offsetByte & 0x7f);
+      }
+
+      deltaBase = objStartOffset - offset;
+    } else if (typeId === 7) {
+      deltaBase = this.read(20).toString("hex");
+    }
+
+    const { buffer: data, engine } = await inflateAsync(
+      this.buffer.slice(this.cursor),
+      { info: true }
+    );
+
+    this.cursor += engine.bytesWritten;
+
+    this.objects.push({
+      index,
+      offset: objStartOffset,
+      type: typeStr,
+      typeId,
+      size,
+      deltaBase,
+      data,
+    });
+  }
+}
+
+const applyDelta = (baseBuf, deltaBuf) => {
+  let cursor = 0;
+
+  const readVarInt = () => {
+    let byte;
+    let num = 0;
+    let shift = 0;
+
+    do {
+      byte = deltaBuf[cursor];
+      cursor += 1;
+      num |= (byte & 0x7f) << shift;
+      shift += 7;
+    } while (byte & 0x80);
+
+    return num;
+  };
+
+  readVarInt();
+  const targetSize = readVarInt();
+  const targetBuf = Buffer.alloc(targetSize);
+  let targetIdx = 0;
+
+  while (cursor < deltaBuf.length) {
+    const opcode = deltaBuf[cursor];
+    cursor += 1;
+
+    if ((opcode & 0x80) === 0) {
+      const length = opcode & 0x7f;
+
+      deltaBuf.copy(targetBuf, targetIdx, cursor, cursor + length);
+      cursor += length;
+      targetIdx += length;
+    } else {
+      let offset = 0;
+      let size = 0;
+
+      if (opcode & 0x01) {
+        offset = deltaBuf[cursor];
+        cursor += 1;
+      }
+
+      if (opcode & 0x02) {
+        offset |= deltaBuf[cursor] << 8;
+        cursor += 1;
+      }
+
+      if (opcode & 0x04) {
+        offset |= deltaBuf[cursor] << 16;
+        cursor += 1;
+      }
+
+      if (opcode & 0x08) {
+        offset |= deltaBuf[cursor] << 24;
+        cursor += 1;
+      }
+
+      if (opcode & 0x10) {
+        size = deltaBuf[cursor];
+        cursor += 1;
+      }
+
+      if (opcode & 0x20) {
+        size |= deltaBuf[cursor] << 8;
+        cursor += 1;
+      }
+
+      if (opcode & 0x40) {
+        size |= deltaBuf[cursor] << 16;
+        cursor += 1;
+      }
+
+      if (size === 0) {
+        size = 0x1_00_00;
+      }
+
+      baseBuf.copy(targetBuf, targetIdx, offset, offset + size);
+      targetIdx += size;
+    }
+  }
+
+  return targetBuf;
+};
+
+/* oxlint-enable no-bitwise */
+
+const computeHash = (obj) => {
+  const header = Buffer.from(`${obj.type.toLowerCase()} ${obj.data.length}\0`);
+
+  const store = Buffer.concat([header, obj.data]);
+
+  return crypto.createHash("sha1").update(store).digest("hex");
+};
+
+const resolveAllDeltas = (objects) => {
+  const offsetMap = new Map();
+  const hashMap = new Map();
+
+  for (const obj of objects) {
+    offsetMap.set(obj.offset, obj);
+  }
+
+  for (const obj of objects) {
+    if (obj.typeId !== 6 && obj.typeId !== 7) {
+      obj.resolvedData = obj.data;
+      const hash = computeHash(obj);
+      hashMap.set(hash, obj);
+    }
+  }
+
+  const resolve = (obj) => {
+    if (obj.resolvedData) {
+      return obj.resolvedData;
+    }
+
+    const baseObj =
+      obj.typeId === 6
+        ? offsetMap.get(obj.deltaBase)
+        : hashMap.get(obj.deltaBase);
+
+    if (!baseObj) {
+      throw new Error(
+        `Base object not found for ${
+          obj.typeId === 6 ? `offset ${obj.deltaBase}` : `hash ${obj.deltaBase}`
+        }`
+      );
+    }
+
+    obj.resolvedData = applyDelta(resolve(baseObj), obj.data);
+    obj.type = baseObj.type;
+
+    const hash = computeHash(obj);
+    hashMap.set(hash, obj);
+
+    return obj.resolvedData;
+  };
+
+  for (const obj of objects) {
+    resolve(obj);
+  }
+
+  return objects;
+};
+
+const extractTree = (treeHash, currentPath, objMap) => {
+  const treeObj = objMap.get(treeHash);
+
+  if (!treeObj) {
+    return;
+  }
+
+  const buffer = treeObj.resolvedData;
+  let cursor = 0;
+
+  while (cursor < buffer.length) {
+    const modeEnd = buffer.indexOf(" ", cursor);
+    const nameEnd = buffer.indexOf(0, cursor);
+
+    if (modeEnd === -1 || nameEnd === -1) {
+      break;
+    }
+
+    const name = buffer.slice(modeEnd + 1, nameEnd).toString("utf-8");
+    const hash = buffer.slice(nameEnd + 1, nameEnd + 21).toString("hex");
+    cursor = nameEnd + 21;
+
+    const entryPath = path.join(currentPath, name);
+    const object = objMap.get(hash);
+
+    if (object) {
+      if (object.type === "BLOB") {
+        fs.writeFileSync(entryPath, object.resolvedData);
+      } else if (object.type === "TREE") {
+        if (!fs.existsSync(entryPath)) {
+          fs.mkdirSync(entryPath);
+        }
+
+        extractTree(hash, entryPath, objMap);
+      }
+    }
+  }
+};
+
+const clone = async () => {
+  const [repoUrl, targetDir] = process.argv.slice(3);
+
+  try {
+    if (targetDir) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+
+    const workDir = targetDir || ".";
+
+    // 1 Discovery
+    const refsBuffer = await fetchRefsWithLogging(repoUrl);
+    const lines = parsePktLines(refsBuffer);
+    const headLine = lines.find((l) => l.data && l.data.includes("HEAD"));
+
+    if (!headLine) {
+      throw new Error("No HEAD found");
+    }
+
+    const [wantHash] = headLine.data.split(" ");
+
+    // 2 Negotiation
+    const rawResponse = await fetchPackfile(repoUrl, wantHash);
+
+    // 3 Demux
+    const purePackfile = demuxSideband(rawResponse);
+
+    // 4 Parse
+    const packParser = new PackParser(purePackfile);
+    const rawObjects = await packParser.parse();
+
+    // 5 Resolve
+    const resolvedObjects = resolveAllDeltas(rawObjects);
+
+    // 6 Create .git directory structure
+    const gitDir = path.join(workDir, ".git");
+    fs.mkdirSync(path.join(gitDir, "objects"), { recursive: true });
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "HEAD"), `ref: refs/heads/main\n`);
+
+    // Write all objects to .git/objects
+    const objMap = new Map();
+
+    for (const obj of resolvedObjects) {
+      const hash = writeObject(
+        obj.type.toLowerCase(),
+        Buffer.from(obj.resolvedData)
+      );
+
+      objMap.set(hash, obj);
+    }
+
+    // Write HEAD ref
+    fs.writeFileSync(
+      path.join(gitDir, "refs", "heads", "main"),
+      `${wantHash}\n`
+    );
+
+    // 7 Checkout
+    const commitObj = objMap.get(wantHash);
+
+    const [, treeHash] = commitObj.resolvedData
+      .toString("utf-8")
+      .match(/tree (?<treeHash>[0-9a-f]{40})/u);
+
+    extractTree(treeHash, workDir, objMap);
+  } catch (error) {
+    console.error("ERROR:", error.message);
+  }
+};
+
 switch (command) {
   case "init": {
     createGitDirectory();
@@ -193,6 +688,11 @@ switch (command) {
 
   case "commit-tree": {
     process.stdout.write(commitTree());
+    break;
+  }
+
+  case "clone": {
+    clone();
     break;
   }
 
